@@ -1,0 +1,76 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: tomato-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgrespassword
+      POSTGRES_DB: tomato_live
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d tomato_live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: tomato-redis
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    container_name: tomato-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: development
+      DATABASE_URL: postgresql+psycopg://postgres:postgrespassword@postgres:5432/tomato_live
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: local-dev-change-me-please-use-strong-secret-in-prod
+      WEBHOOK_SECRET: whsec_aiopen_r2_test
+      EVAL_ENABLED: "true"
+      LOG_LEVEL: INFO
+    ports:
+      - "8000:8000"
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+
+  worker:
+    build: .
+    container_name: tomato-worker
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_started
+    environment:
+      ENVIRONMENT: development
+      DATABASE_URL: postgresql+psycopg://postgres:postgrespassword@postgres:5432/tomato_live
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: local-dev-change-me-please-use-strong-secret-in-prod
+      WEBHOOK_SECRET: whsec_aiopen_r2_test
+      EVAL_ENABLED: "true"
+      LOG_LEVEL: INFO
+      RQ_SIMPLE_WORKER: "true"
+    command: python -m app.workers.run_worker
+
+volumes:
+  pg_data:
+  redis_data:

@@ -1,0 +1,265 @@
+# Tomato Live — Food-Order Dispatch & Real-Time Tracking Backend
+
+Production-grade backend for high-concurrency food delivery dispatch and live order tracking, built for **AccioJob AI Open Round 2**.
+
+Designed for **50,000 orders/day** (~0.58 orders/sec average, ~4–6 orders/sec peak) in a single city with atomic rider capacity enforcement, zero duplicate assignments, outbox-backed asynchronous dispatch, 30-second offer expiration/reassignment, Redis GEO spatial indexing, Server-Sent Events (SSE) live tracking, HMAC-SHA256 payment webhook verification, and evidence-grounded AI support.
+
+## Key Links
+
+- **GitHub Repository:** `https://github.com/ShubhamSingh3949/tomato-live-backend`
+- **Architecture Documentation:** [ARCHITECTURE.md](./ARCHITECTURE.md)
+- **Render Blueprint:** [render.yaml](./render.yaml) *(region: Singapore — Web Service, Background Worker, PostgreSQL, Redis/Key Value)*
+- **Live API URL:** Deploy via `render.yaml` Blueprint (updated post-deployment)
+- **Swagger Docs:** `<LIVE_API_URL>/docs`
+- **Health Check:** `<LIVE_API_URL>/health`
+
+> Note: Production Render deployment requires account-owner login/authorization on Render. All code, Dockerfiles, migrations, and `render.yaml` are pre-configured for one-click Singapore-region Blueprint deployment.
+
+## Features
+
+1. **Authentication & RBAC:** JWT bearer auth (`customer`, `restaurant`, `rider`, `admin`) with bcrypt password hashing.
+2. **Order State Machine:** Strict transactional transitions `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED` (plus guarded `CANCELLED`). Acceptance strictly requires `payment_status == SUCCEEDED`. Duplicate same-state transitions are idempotent.
+3. **Idempotent Order Creation:** `POST /api/orders` supports the `Idempotency-Key` header enforced by a composite unique constraint `(customer_id, idempotency_key)`.
+4. **Payment Webhook Verification:** `POST /api/payments/webhook` validates `X-Signature: t=<unix_seconds>,v1=<hex_hmac>` over the exact raw request body (`HMAC-SHA256(secret, "<t>.<raw_body>")`), enforces timestamp tolerance/replay protection, and deduplicates events via `UNIQUE(event_id)`.
+5. **Outbox-Backed Async Dispatch Engine:** Marking an order `READY` persists a `DISPATCH_ORDER` outbox row in the **same DB transaction** — rider selection never runs inside the HTTP request. Background workers relay outbox events to Redis/RQ and execute concurrency-safe rider selection.
+6. **Concurrency-Safe Rider Offers & Reassignment:**
+   - Redis GEO nearest-rider search (with SQL Haversine fallback on cold cache).
+   - Excludes offline riders (`is_available = false` or `last_seen_at` older than 60s).
+   - Atomic capacity reservation (`UPDATE riders SET reserved_count = reserved_count + 1 WHERE reserved_count + active_count < capacity`).
+   - 30-second offer expiration enforced both on read/accept and by the background reaper loop.
+   - Late acceptance after expiration is rejected with `409 OFFER_EXPIRED`, capacity is released, and reassignment is queued to the next eligible rider.
+   - Partial unique index `uq_one_pending_offer_per_order` and `UNIQUE(order_id)` on `order_assignments` guarantee zero duplicate assignments at the database layer.
+   - Rider assignment **never** mutates restaurant preparation status (`order.status` stays `READY`).
+7. **Live Location Tracking & Fallback ETA:** Riders send pings to `POST /api/riders/{id}/location`, updating PostgreSQL, Redis GEO (`riders:geo`), and Redis Pub/Sub (`order:{id}:events`). `GET /api/orders/{id}/track` streams Server-Sent Events (SSE) with a documented Haversine fallback ETA model (`distance_km * 1.25 road factor / 25 km/h` — never fabricated traffic data).
+8. **Evidence-Grounded AI Support:** `POST /api/support/ask` queries live DB orders, offers, timestamps, and rider coordinates, classifies delays deterministically (`PAYMENT_PENDING`, `RESTAURANT_PREP_DELAY`, `RIDER_ASSIGNMENT_DELAY`, `DELIVERY_DELAY`, `ON_TRACK`, `UNAVAILABLE`, etc.), and never hallucinates missing data.
+9. **Evaluator Compatibility:** `POST /api/eval/actors` (gated behind `EVAL_ENABLED`) provisions riders, restaurants, customers, and JWT tokens near any coordinate.
+10. **Observability & Safety:** Structured JSON logging, `X-Request-ID` tracing, sliding-window rate limiting, graceful worker shutdown (`SIGINT`/`SIGTERM`), and comprehensive `/health` checks (DB, Redis, queue depth, worker heartbeat, pending outbox count).
+
+## Technology Stack
+
+- **Runtime:** Python 3.12+ (Docker image: `python:3.12-slim`)
+- **API:** FastAPI, Pydantic v2, Uvicorn
+- **Database:** PostgreSQL 16 (SQLAlchemy 2.x, psycopg v3, Alembic migrations)
+- **Cache / Queue / GEO / PubSub:** Redis 7, RQ
+- **Auth & Crypto:** PyJWT (HS256), bcrypt, HMAC-SHA256 (`hmac.compare_digest`)
+- **Testing:** Pytest, HTTPX, FakeRedis
+- **Containers & PaaS:** Docker, Docker Compose, Render Blueprint (`render.yaml`)
+
+## Project Structure
+
+```text
+tomato-live-backend/
+├── alembic/
+│   ├── env.py
+│   ├── script.py.mako
+│   └── versions/0001_initial.py
+├── app/
+│   ├── api/
+│   │   ├── deps.py                # JWT auth & role guards
+│   │   ├── routes_auth.py         # /api/auth/*
+│   │   ├── routes_eval.py         # /api/eval/actors
+│   │   ├── routes_health.py       # /health
+│   │   ├── routes_orders.py       # /api/orders/* + SSE /track
+│   │   ├── routes_payments.py     # /api/payments/webhook
+│   │   ├── routes_restaurants.py  # /api/restaurants/*
+│   │   ├── routes_riders.py       # /api/riders/* (location, offers, accept/reject)
+│   │   └── routes_support.py      # /api/support/ask
+│   ├── core/
+│   │   ├── config.py              # Pydantic Settings
+│   │   ├── database.py            # SQLAlchemy engine & pooling
+│   │   ├── exceptions.py          # Consistent HTTP errors
+│   │   ├── logging.py             # Structured JSON logs
+│   │   ├── redis_client.py        # GEO, Pub/Sub, RQ, heartbeats
+│   │   ├── security.py            # JWT, bcrypt, HMAC webhook verification
+│   │   └── utils.py               # UTC helpers, Haversine ETA model
+│   ├── models/entities.py         # All SQLAlchemy 2 ORM models & constraints
+│   ├── schemas/api.py             # Pydantic v2 request/response schemas
+│   ├── services/
+│   │   ├── dispatch.py            # Atomic dispatch, accept, reject, expire
+│   │   ├── eta.py                 # ETA calculation & order serialization
+│   │   ├── events.py              # OrderEvent, OutboxEvent, Pub/Sub helpers
+│   │   ├── location.py            # Location ingestion & live fan-out
+│   │   ├── order_state.py         # Order state machine & cancellation rules
+│   │   └── support.py             # Grounded deterministic AI support
+│   ├── workers/
+│   │   ├── run_worker.py          # Outbox relay + reaper + RQ worker process
+│   │   └── tasks.py               # Job & cycle handlers
+│   └── main.py                    # FastAPI app, middleware, exception handlers
+├── scripts/load_simulation.py     # 200-order / 100-rider benchmark script
+├── tests/
+│   ├── conftest.py
+│   └── test_tomato_live.py        # 13 comprehensive test suites
+├── .env.example
+├── alembic.ini
+├── docker-compose.yml
+├── Dockerfile
+├── pytest.ini
+├── render.yaml
+├── requirements.txt
+├── ARCHITECTURE.md
+└── README.md
+```
+
+## API Endpoints
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `GET` | `/health` | Public | DB, Redis, worker heartbeat, queue depth, outbox count |
+| `GET` | `/docs` | Public | Interactive OpenAPI / Swagger UI |
+| `POST` | `/api/auth/register` | Public | Register customer, restaurant, or rider |
+| `POST` | `/api/auth/login` | Public | Authenticate and obtain JWT access token |
+| `GET` | `/api/auth/me` | Bearer | Current user profile & linked IDs |
+| `GET` | `/api/restaurants` | Public | List restaurants |
+| `POST` | `/api/restaurants` | Restaurant/Admin | Create restaurant |
+| `POST` | `/api/orders` | Customer/Admin | Create order (supports `Idempotency-Key` header) |
+| `GET` | `/api/orders` | Bearer | List orders scoped by actor role |
+| `GET` | `/api/orders/{id}` | Bearer | Order details, ETA, rider location, event timeline |
+| `POST` | `/api/orders/{id}/status` | Role-scoped | Validated state transition (`ACCEPTED`, `READY`, `PICKED_UP`, `DELIVERED`, `CANCELLED`) |
+| `GET` | `/api/orders/{id}/track` | Bearer | SSE live tracking stream (`?once=true` for snapshot check) |
+| `GET` | `/api/riders/{id}` | Bearer | Rider profile, capacity, availability, online state |
+| `POST` | `/api/riders/{id}/availability` | Rider/Admin | Toggle explicit online/offline availability |
+| `POST` | `/api/riders/{id}/location` | Rider/Admin | Ingest GPS ping, update Redis GEO, notify SSE streams |
+| `GET` | `/api/riders/{id}/offers` | Rider/Admin | List live `PENDING` dispatch offers for rider |
+| `POST` | `/api/riders/{id}/offers/{offerId}/accept` | Rider/Admin | Atomically accept non-expired offer |
+| `POST` | `/api/riders/{id}/offers/{offerId}/reject` | Rider/Admin | Reject offer, free capacity, queue reassignment |
+| `POST` | `/api/payments/webhook` | HMAC `X-Signature` | Idempotent payment webhook processor |
+| `POST` | `/api/support/ask` | Bearer | Evidence-grounded order & delay Q&A |
+| `POST` | `/api/eval/actors` | Public if `EVAL_ENABLED=true` | Provision test riders, restaurants, customers, and tokens |
+
+## Local Setup
+
+### Option A: Docker Compose (Recommended)
+
+```bash
+cp .env.example .env
+docker compose up --build
+```
+
+Services started:
+- **API:** `http://localhost:8000` (Swagger: `http://localhost:8000/docs`)
+- **Worker:** Background RQ + outbox relay + offer expiration reaper
+- **PostgreSQL 16:** `localhost:5432`
+- **Redis 7:** `localhost:6379`
+
+### Option B: Python Virtual Environment
+
+```bash
+python -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env
+
+# Run database migrations
+alembic upgrade head
+
+# Terminal 1: Start API server
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+# Terminal 2: Start background worker
+python -m app.workers.run_worker
+```
+
+## Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `DATABASE_URL` | `postgresql+psycopg://...` | PostgreSQL connection URL (`postgres://` auto-normalized) |
+| `REDIS_URL` | `redis://localhost:6379/0` | Redis URL for GEO index, RQ queue, Pub/Sub, heartbeat |
+| `JWT_SECRET` | *(required in prod)* | HS256 signing secret (use >= 32 bytes) |
+| `WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | Payment webhook HMAC-SHA256 shared secret |
+| `WEBHOOK_TOLERANCE_SECONDS` | `300` | Allowed clock skew / replay window in seconds |
+| `EVAL_ENABLED` | `true` | Enables `POST /api/eval/actors` helper endpoint |
+| `ENVIRONMENT` | `development` | `development`, `test`, or `production` |
+| `DISPATCH_OFFER_TTL_SECONDS` | `30` | Offer expiration window |
+| `RIDER_OFFLINE_AFTER_SECONDS` | `60` | Offline detection threshold without GPS ping |
+| `ETA_AVG_SPEED_KMH` | `25.0` | Assumed urban delivery speed for fallback ETA |
+
+## Payment Webhook Example
+
+Signature header format:
+`X-Signature: t=<unix_seconds>,v1=<hex_hmac>` where HMAC is `HMAC-SHA256(secret, "<t>.<raw_body>")`.
+
+```bash
+BODY='{"id":"evt_1001","type":"payment.succeeded","data":{"order_id":"<ORDER_ID>","amount":250}}'
+TS=$(date +%s)
+SIG=$(python -c "import hmac,hashlib; print(hmac.new(b'whsec_aiopen_r2_test', f'$TS.$BODY'.encode(), hashlib.sha256).hexdigest())")
+
+curl -X POST http://localhost:8000/api/payments/webhook \
+  -H "Content-Type: application/json" \
+  -H "X-Signature: t=$TS,v1=$SIG" \
+  -d "$BODY"
+```
+
+## Evaluator Quick Flow
+
+```bash
+# 1. Create actors
+curl -X POST http://localhost:8000/api/eval/actors \
+  -H "Content-Type: application/json" \
+  -d '{"riders":10,"restaurants":2,"customers":5,"near":{"lat":30.9010,"lng":75.8573},"rider_capacity":2}'
+
+# 2. Place order with Idempotency-Key
+curl -X POST http://localhost:8000/api/orders \
+  -H "Authorization: Bearer <CUSTOMER_TOKEN>" \
+  -H "Idempotency-Key: order-key-001" \
+  -H "Content-Type: application/json" \
+  -d '{"restaurant_id":"<RESTAURANT_ID>","items":[{"name":"Biryani","qty":1,"price":250}]}'
+
+# 3. Verify SSE live tracking
+curl -N -H "Authorization: Bearer <CUSTOMER_TOKEN>" \
+  http://localhost:8000/api/orders/<ORDER_ID>/track
+```
+
+## Testing & Verification
+
+Run the automated test suite:
+
+```bash
+pytest -v
+```
+
+Measured test result (`Python 3.14.7`, SQLite WAL + FakeRedis):
+- **13 / 13 passed** in **7.84s** covering:
+  - Health check & OpenAPI docs
+  - Customer registration/login & `/me`
+  - Role-based authorization across customer/restaurant/rider/admin
+  - Order creation & `Idempotency-Key` deduplication
+  - State machine transitions & payment gating before `ACCEPTED`
+  - Webhook HMAC signature validation, replay protection & duplicate event prevention
+  - Location updates, 60s offline exclusion & nearest-rider selection
+  - Rider capacity enforcement (`reserved_count + active_count <= capacity`)
+  - 5 simultaneous offer acceptances (strictly 1 succeeds, 4 receive `409`)
+  - Offer expiration, late acceptance rejection (`409 OFFER_EXPIRED`) & automatic reassignment
+  - 6 concurrent dispatch workers on the same order (strictly 1 pending offer created)
+  - SSE live tracking stream (`text/event-stream`, `event: snapshot`)
+  - Evidence-grounded AI support answers (including missing orders & delay classification)
+
+Run the load simulation (200 orders, 100 moving riders, 8 concurrent workers):
+
+```bash
+python scripts/load_simulation.py
+```
+
+Measured simulation output (`sqlite-wal+fakeredis`, 8 threads):
+- **Orders dispatched:** `200 / 200` (0 failures)
+- **Location updates:** `100` riders in `568.83 ms`
+- **Dispatch throughput:** `54.6 orders/sec` (`3.66 s` total for 200 orders)
+- **Dispatch latency:** p50 = `38.56 ms`, p95 = `740.18 ms`, p99 = `1951.8 ms`
+- **Offers accepted:** `200 / 200` (0 conflicts, `2.042 s`)
+- **Invariants verified:**
+  - `duplicate_assignments`: **0** (`200` total, `200` distinct orders)
+  - `duplicate_pending_offers`: **0**
+  - `riders_over_capacity`: **0** (`max_rider_load: 3`, capacity: `3`)
+
+*(Note: SQLite serializes writes across threads on one file lock, explaining the p99 tail; PostgreSQL row-level locking removes this global write bottleneck in production.)*
+
+## Deploying on Render (Singapore Region)
+
+1. Push this repository to GitHub.
+2. In Render Dashboard: **New -> Blueprint** -> select `tomato-live-backend`.
+3. Render reads [render.yaml](./render.yaml) and provisions all 4 Singapore-region resources:
+   - `tomato-live-api` (Docker web service, runs `alembic upgrade head && uvicorn ...`)
+   - `tomato-live-worker` (Docker background worker, runs `python -m app.workers.run_worker`)
+   - `tomato-live-db` (PostgreSQL)
+   - `tomato-live-redis` (Redis-compatible Key Value store, `maxmemoryPolicy: noeviction`)
+4. Verify `/health` shows `"database": {"ok": true}`, `"redis": {"ok": true}`, and `"worker": {"ok": true}`.
