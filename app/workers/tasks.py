@@ -84,41 +84,48 @@ def relay_outbox_events(use_rq: bool = True, batch_size: int | None = None) -> i
         if not rows:
             return 0
 
+        claimed: list[tuple[str, str]] = []
         for row in rows:
             if row.event_type != "DISPATCH_ORDER":
-                row.status = OutboxStatus.PROCESSED.value
-                row.processed_at = now
-                session.commit()
+                session.execute(
+                    update(OutboxEvent)
+                    .where(OutboxEvent.id == row.id, OutboxEvent.status == OutboxStatus.PENDING.value)
+                    .values(status=OutboxStatus.PROCESSED.value, processed_at=now)
+                    .execution_options(synchronize_session=False)
+                )
                 published += 1
                 continue
 
             order_id = (row.payload or {}).get("order_id") or row.aggregate_id
-            # Atomically mark PUBLISHED before enqueueing so another relay doesn't duplicate
+            # Claim all rows inside the single locked transaction before committing
             claim = session.execute(
                 update(OutboxEvent)
                 .where(OutboxEvent.id == row.id, OutboxEvent.status == OutboxStatus.PENDING.value)
                 .values(status=OutboxStatus.PUBLISHED.value, attempts=row.attempts + 1)
                 .execution_options(synchronize_session=False)
             )
-            if claim.rowcount != 1:
-                continue
-            session.commit()
+            if claim.rowcount == 1:
+                claimed.append((row.id, order_id))
 
+        # Single commit releases all row locks cleanly before talking to Redis/RQ
+        session.commit()
+
+        for outbox_id, order_id in claimed:
             try:
                 if use_rq:
                     queue = redis_manager.get_queue()
                     queue.enqueue(
                         process_dispatch_job,
                         order_id,
-                        row.id,
+                        outbox_id,
                         job_timeout=60,
                     )
                 else:
-                    process_dispatch_job(order_id, row.id)
+                    process_dispatch_job(order_id, outbox_id)
                 published += 1
             except Exception as exc:
-                logger.warning("Failed to enqueue outbox event %s: %s", row.id, exc)
-                _mark_outbox_retry(session, row.id, str(exc))
+                logger.warning("Failed to enqueue outbox event %s: %s", outbox_id, exc)
+                _mark_outbox_retry(session, outbox_id, str(exc))
 
         return published
     finally:

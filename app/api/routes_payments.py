@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.database import get_db
+from app.core.database import get_db, is_postgres
 from app.core.exceptions import AppError, NotFoundError, UnauthorizedError
 from app.core.security import verify_webhook_signature
 from app.core.utils import utcnow
@@ -42,14 +42,19 @@ async def payment_webhook(
     # Idempotency check before insert
     existing = db.execute(select(PaymentEvent).where(PaymentEvent.event_id == payload.id)).scalar_one_or_none()
     if existing:
+        existing_order = db.get(Order, existing.order_id)
         return {
             "status": "duplicate_ignored",
             "event_id": payload.id,
             "order_id": existing.order_id,
-            "payment_status": existing.event_type,
+            "event_type": existing.event_type,
+            "payment_status": existing_order.payment_status if existing_order else None,
         }
 
-    order = db.get(Order, payload.data.order_id)
+    order_stmt = select(Order).where(Order.id == payload.data.order_id)
+    if is_postgres(db):
+        order_stmt = order_stmt.with_for_update()
+    order = db.execute(order_stmt).scalar_one_or_none()
     if order is None:
         raise NotFoundError(f"Order {payload.data.order_id} not found")
 

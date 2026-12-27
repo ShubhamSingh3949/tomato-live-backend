@@ -459,3 +459,85 @@ def test_support_grounded_answers(client, session_factory):
     )
     assert ask_delay.status_code == 200
     assert ask_delay.json()["delay_classification"] == "RIDER_ASSIGNMENT_DELAY"
+
+
+# 20. Full lifecycle + reject/reassign + capacity release on DELIVERED
+def test_full_lifecycle_reject_reassign_and_delivery_release(client, session_factory):
+    actors = _bootstrap_eval(client, riders=2, restaurants=1, customers=1, capacity=1)
+    r1, r2 = actors["riders"][0], actors["riders"][1]
+    order = _create_ready_order(client, actors, event_id="evt_full_1")
+
+    relay_outbox_events(use_rq=False)
+    off1_id = client.get(f"/api/riders/{r1['id']}/offers", headers=_auth(r1["token"])).json()["offers"][0]["offer_id"]
+
+    # r1 rejects -> capacity freed immediately and reassignment queued
+    rej = client.post(f"/api/riders/{r1['id']}/offers/{off1_id}/reject", headers=_auth(r1["token"]))
+    assert rej.status_code == 200
+    assert rej.json()["offer_status"] == "REJECTED"
+    with session_factory() as db:
+        assert db.get(Rider, r1["id"]).reserved_count == 0
+
+    relay_outbox_events(use_rq=False)
+    off2_id = client.get(f"/api/riders/{r2['id']}/offers", headers=_auth(r2["token"])).json()["offers"][0]["offer_id"]
+    acc = client.post(f"/api/riders/{r2['id']}/offers/{off2_id}/accept", headers=_auth(r2["token"]))
+    assert acc.status_code == 200
+    assert acc.json()["order_status"] == "READY"  # Restaurant status unchanged!
+
+    # Pickup & deliver as assigned rider
+    p = client.post(f"/api/orders/{order['id']}/status", json={"status": "PICKED_UP"}, headers=_auth(r2["token"]))
+    assert p.status_code == 200
+    d = client.post(f"/api/orders/{order['id']}/status", json={"status": "DELIVERED"}, headers=_auth(r2["token"]))
+    assert d.status_code == 200
+
+    with session_factory() as db:
+        rider2 = db.get(Rider, r2["id"])
+        assert rider2.active_count == 0
+        assert rider2.reserved_count == 0
+
+
+# 21. PostgreSQL dialect SQL compilation verification (locking, constraints, partial index)
+def test_postgres_dialect_sql_compilation():
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.schema import CreateIndex, CreateTable
+
+    from app.models.entities import OrderAssignment, OutboxEvent, Rider, RiderOffer
+
+    pg = postgresql.dialect()
+    skip_locked_sql = str(
+        select(OutboxEvent)
+        .where(OutboxEvent.status == "PENDING")
+        .with_for_update(skip_locked=True)
+        .compile(dialect=pg)
+    )
+    assert "FOR UPDATE SKIP LOCKED" in skip_locked_sql
+
+    rider_ddl = str(CreateTable(Rider.__table__).compile(dialect=pg))
+    assert "ck_rider_capacity_limit" in rider_ddl
+    assert "reserved_count + active_count <= capacity" in rider_ddl
+
+    assign_ddl = str(CreateTable(OrderAssignment.__table__).compile(dialect=pg))
+    assert "UNIQUE (order_id)" in assign_ddl
+
+    partial_idx = next(i for i in RiderOffer.__table__.indexes if i.name == "uq_one_pending_offer_per_order")
+    idx_ddl = str(CreateIndex(partial_idx).compile(dialect=pg))
+    assert "UNIQUE INDEX" in idx_ddl
+    assert "WHERE status = 'PENDING'" in idx_ddl
+
+
+# 22. Eval endpoint respects EVAL_ENABLED=false flag
+def test_eval_endpoint_respects_flag(client, monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("EVAL_ENABLED", "false")
+    get_settings.cache_clear()
+    try:
+        resp = client.post(
+            "/api/eval/actors",
+            json={"riders": 1, "restaurants": 1, "customers": 1, "near": {"lat": 30.9, "lng": 75.85}},
+        )
+        assert resp.status_code == 403
+        assert resp.json()["error"]["code"] == "EVAL_DISABLED"
+    finally:
+        monkeypatch.setenv("EVAL_ENABLED", "true")
+        get_settings.cache_clear()
+

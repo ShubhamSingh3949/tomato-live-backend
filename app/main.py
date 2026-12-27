@@ -55,6 +55,8 @@ rate_limiter = SlidingWindowRateLimiter()
 async def lifespan(_app: FastAPI):
     settings = get_settings()
     configure_logging(settings.log_level)
+    if settings.environment == "production" and settings.jwt_secret.startswith("dev-only-"):
+        logger.warning("SECURITY WARNING: Default development JWT_SECRET is active in production!")
     if settings.auto_create_tables:
         Base.metadata.create_all(bind=get_engine())
     logger.info("Tomato Live API started", extra={"environment": settings.environment})

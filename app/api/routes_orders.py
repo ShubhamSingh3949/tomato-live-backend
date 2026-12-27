@@ -219,7 +219,7 @@ async def track_order_sse(
                 emitted = False
                 if pubsub is not None:
                     try:
-                        msg = pubsub.get_message(timeout=0.1)
+                        msg = pubsub.get_message(timeout=0.05)
                         if msg and msg.get("type") == "message":
                             raw_data = msg.get("data")
                             if isinstance(raw_data, bytes):
@@ -228,6 +228,9 @@ async def track_order_sse(
                             ev_name = parsed.get("event", "update")
                             yield f"event: {ev_name}\ndata: {json.dumps(parsed)}\n\n"
                             emitted = True
+                            ev_status = (parsed.get("data") or {}).get("status")
+                            if ev_status in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value):
+                                break
                     except Exception:
                         pubsub = None
 

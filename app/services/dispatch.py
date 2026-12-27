@@ -57,7 +57,7 @@ def expire_stale_offers(db: Session, order_id: str | None = None, limit: int = 2
         query = query.with_for_update(skip_locked=True)
 
     stale_offers = db.execute(query).scalars().all()
-    expired_count = 0
+    expired_offers: list[tuple[str, str]] = []
 
     for offer in stale_offers:
         res = db.execute(
@@ -70,7 +70,7 @@ def expire_stale_offers(db: Session, order_id: str | None = None, limit: int = 2
             continue
 
         _release_offer_capacity(db, offer, now)
-        expired_count += 1
+        expired_offers.append((offer.order_id, offer.id))
 
         order = db.get(Order, offer.order_id)
         if order and order.status == OrderStatus.READY.value and order.assigned_rider_id is None:
@@ -96,16 +96,16 @@ def expire_stale_offers(db: Session, order_id: str | None = None, limit: int = 2
                 payload={"offer_id": offer.id, "rider_id": offer.rider_id},
             )
 
-    if expired_count > 0:
+    if expired_offers:
         db.commit()
-        for offer in stale_offers:
+        for oid, off_id in expired_offers:
             publish_live_order_update(
-                offer.order_id,
+                oid,
                 "offer_expired",
-                {"offer_id": offer.id, "rider_id": offer.rider_id},
+                {"offer_id": off_id},
             )
 
-    return expired_count
+    return len(expired_offers)
 
 
 def _get_candidate_riders(

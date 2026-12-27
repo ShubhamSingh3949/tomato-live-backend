@@ -219,7 +219,7 @@ pytest -v
 ```
 
 Measured test result (`Python 3.14.7`, SQLite WAL + FakeRedis):
-- **13 / 13 passed** in **7.84s** covering:
+- **16 / 16 passed** in **9.53s** covering:
   - Health check & OpenAPI docs
   - Customer registration/login & `/me`
   - Role-based authorization across customer/restaurant/rider/admin
@@ -233,6 +233,9 @@ Measured test result (`Python 3.14.7`, SQLite WAL + FakeRedis):
   - 6 concurrent dispatch workers on the same order (strictly 1 pending offer created)
   - SSE live tracking stream (`text/event-stream`, `event: snapshot`)
   - Evidence-grounded AI support answers (including missing orders & delay classification)
+  - Full lifecycle (`reject -> reassign -> accept -> PICKED_UP -> DELIVERED`) & active capacity release
+  - PostgreSQL dialect SQL compilation (`FOR UPDATE SKIP LOCKED`, CHECK constraints, partial unique index)
+  - Evaluator endpoint flag enforcement (`EVAL_ENABLED=false` returns `403`)
 
 Run the load simulation (200 orders, 100 moving riders, 8 concurrent workers):
 
@@ -242,14 +245,20 @@ python scripts/load_simulation.py
 
 Measured simulation output (`sqlite-wal+fakeredis`, 8 threads):
 - **Orders dispatched:** `200 / 200` (0 failures)
-- **Location updates:** `100` riders in `568.83 ms`
-- **Dispatch throughput:** `54.6 orders/sec` (`3.66 s` total for 200 orders)
-- **Dispatch latency:** p50 = `38.56 ms`, p95 = `740.18 ms`, p99 = `1951.8 ms`
-- **Offers accepted:** `200 / 200` (0 conflicts, `2.042 s`)
+- **Location updates:** `100` riders in `733.03 ms`
+- **Dispatch throughput:** `58.7 orders/sec` (`3.409 s` total for 200 orders)
+- **Dispatch latency:** p50 = `33.73 ms`, p95 = `469.06 ms`, p99 = `2068.41 ms`
+- **Offers accepted:** `200 / 200` (0 conflicts, `2.014 s`)
 - **Invariants verified:**
   - `duplicate_assignments`: **0** (`200` total, `200` distinct orders)
   - `duplicate_pending_offers`: **0**
   - `riders_over_capacity`: **0** (`max_rider_load: 3`, capacity: `3`)
+
+Live production verification script (run immediately after Render deployment):
+
+```bash
+python scripts/verify_live.py https://<YOUR-SERVICE>.onrender.com
+```
 
 *(Note: SQLite serializes writes across threads on one file lock, explaining the p99 tail; PostgreSQL row-level locking removes this global write bottleneck in production.)*
 
