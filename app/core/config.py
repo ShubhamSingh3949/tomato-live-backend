@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from typing import Literal
 
@@ -20,10 +21,13 @@ class Settings(BaseSettings):
 
     # Database & Redis
     database_url: str = "postgresql+psycopg://postgres:postgres@localhost:5432/tomato_live"
+    database_url_pooled: str | None = None
+    postgres_url: str | None = None
     db_pool_size: int = 10
     db_max_overflow: int = 20
     db_pool_recycle: int = 1800
     redis_url: str = "redis://localhost:6379/0"
+    upstash_redis_url: str | None = None
 
     # Security
     jwt_secret: str = "dev-only-change-me-in-production-tomato-live-secret-key"
@@ -53,10 +57,10 @@ class Settings(BaseSettings):
     outbox_batch_size: int = 50
     outbox_max_attempts: int = 10
 
-    # SSE
+    # SSE (kept safely below Vercel Hobby 300s Function maxDuration so clients reconnect cleanly)
     sse_poll_interval_seconds: float = 1.0
     sse_heartbeat_seconds: float = 15.0
-    sse_max_duration_seconds: float = 300.0
+    sse_max_duration_seconds: float = 240.0
 
     # CORS
     cors_origins: str = "*"
@@ -73,14 +77,32 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None
 
     @property
+    def is_vercel(self) -> bool:
+        return os.getenv("VERCEL") == "1"
+
+    @property
+    def effective_redis_url(self) -> str:
+        """Prefer REDIS_URL; fall back to UPSTASH_REDIS_URL if explicitly provided by Marketplace."""
+        if self.redis_url and self.redis_url != "redis://localhost:6379/0":
+            return self.redis_url.strip()
+        if self.upstash_redis_url:
+            return self.upstash_redis_url.strip()
+        return self.redis_url.strip()
+
+    @property
     def normalized_database_url(self) -> str:
-        """Normalize postgres:// or postgresql:// URLs from PaaS providers (e.g. Render) to psycopg v3."""
-        url = self.database_url.strip()
-        if url.startswith("postgres://"):
-            return url.replace("postgres://", "postgresql+psycopg://", 1)
-        if url.startswith("postgresql://") and "+psycopg" not in url and "+asyncpg" not in url:
-            return url.replace("postgresql://", "postgresql+psycopg://", 1)
-        return url
+        """Normalize postgres:// or postgresql:// URLs to psycopg v3 while preserving query params (e.g. sslmode)."""
+        raw = self.database_url.strip()
+        if raw == "postgresql+psycopg://postgres:postgres@localhost:5432/tomato_live":
+            if self.database_url_pooled:
+                raw = self.database_url_pooled.strip()
+            elif self.postgres_url:
+                raw = self.postgres_url.strip()
+        if raw.startswith("postgres://"):
+            return raw.replace("postgres://", "postgresql+psycopg://", 1)
+        if raw.startswith("postgresql://") and "+psycopg" not in raw and "+asyncpg" not in raw:
+            return raw.replace("postgresql://", "postgresql+psycopg://", 1)
+        return raw
 
     @property
     def cors_origin_list(self) -> list[str]:

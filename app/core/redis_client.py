@@ -17,6 +17,7 @@ WORKER_HEARTBEAT_KEY = "worker:heartbeat"
 class RedisManager:
     def __init__(self) -> None:
         self._client: redis.Redis | None = None
+        self._raw_client: redis.Redis | None = None
         self._override: redis.Redis | None = None
 
     def set_client(self, client: redis.Redis | None) -> None:
@@ -29,7 +30,7 @@ class RedisManager:
         if self._client is None:
             settings = get_settings()
             self._client = redis.Redis.from_url(
-                settings.redis_url,
+                settings.effective_redis_url,
                 decode_responses=True,
                 socket_connect_timeout=3,
                 socket_timeout=5,
@@ -47,17 +48,42 @@ class RedisManager:
     def get_queue(self, name: str | None = None) -> Queue:
         settings = get_settings()
         qname = name or settings.rq_queue_name
-        # RQ expects bytes-friendly connection if using binary serialization;
-        # create a dedicated non-decoded client unless overridden (FakeRedis works directly).
+        # RQ expects bytes-friendly connection for binary payloads; cache a single raw client.
         if self._override is not None:
             return Queue(qname, connection=self._override, is_async=False)
-        raw_conn = redis.Redis.from_url(
-            settings.redis_url,
-            decode_responses=False,
-            socket_connect_timeout=3,
-            socket_timeout=5,
-        )
-        return Queue(qname, connection=raw_conn)
+        if self._raw_client is None:
+            self._raw_client = redis.Redis.from_url(
+                settings.effective_redis_url,
+                decode_responses=False,
+                socket_connect_timeout=3,
+                socket_timeout=5,
+                health_check_interval=30,
+            )
+        return Queue(qname, connection=self._raw_client)
+
+    def check_rate_limit(self, key: str, limit: int, window_seconds: int = 60) -> bool | None:
+        """Distributed sliding-window rate limiter backed by Redis ZSET.
+
+        Returns True (allowed), False (limit exceeded), or None if Redis is unavailable
+        so callers can fall back gracefully to local limiting.
+        """
+        try:
+            client = self.get_client()
+            now_ms = int(time.time() * 1000)
+            window_start = now_ms - (window_seconds * 1000)
+            redis_key = f"rl:{key}"
+            member = f"{now_ms}-{time.perf_counter_ns()}"
+            pipe = client.pipeline(transaction=True)
+            pipe.zremrangebyscore(redis_key, 0, window_start)
+            pipe.zadd(redis_key, {member: now_ms})
+            pipe.zcard(redis_key)
+            pipe.expire(redis_key, window_seconds + 5)
+            results = pipe.execute()
+            count = int(results[2])
+            return count <= limit
+        except Exception as exc:
+            logger.debug("Redis rate limit fallback triggered: %s", exc)
+            return None
 
     # --- Rider GEO & Location Cache ---
     def update_rider_location(

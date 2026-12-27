@@ -23,9 +23,15 @@ def _build_engine(database_url: str | None = None) -> Engine:
         if ":memory:" in url or "mode=memory" in url:
             kwargs["poolclass"] = StaticPool
     else:
-        kwargs["pool_size"] = settings.db_pool_size
-        kwargs["max_overflow"] = settings.db_max_overflow
-        kwargs["pool_recycle"] = settings.db_pool_recycle
+        # Use conservative pools on Vercel Fluid Compute to avoid exhausting managed Postgres limits
+        if settings.is_vercel:
+            kwargs["pool_size"] = min(settings.db_pool_size, 3)
+            kwargs["max_overflow"] = min(settings.db_max_overflow, 5)
+            kwargs["pool_recycle"] = min(settings.db_pool_recycle, 300)
+        else:
+            kwargs["pool_size"] = settings.db_pool_size
+            kwargs["max_overflow"] = settings.db_max_overflow
+            kwargs["pool_recycle"] = settings.db_pool_recycle
 
     engine = create_engine(url, **kwargs)
 

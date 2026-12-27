@@ -23,8 +23,8 @@ flowchart LR
         E["Evaluator / Admin"]
     end
 
-    subgraph API["FastAPI Web Service (Render Singapore)"]
-        MW["Middleware: Request ID, JSON Logs, CORS, Rate Limit"]
+    subgraph API["FastAPI Web Service (Vercel Fluid Compute - sin1)"]
+        MW["Middleware: Request ID, JSON Logs, CORS, Redis Rate Limit"]
         ORD["Orders & State Machine"]
         PAY["Payment Webhook (HMAC-SHA256)"]
         LOC["Rider Location Ingestion"]
@@ -37,7 +37,7 @@ flowchart LR
         RD[("Redis 7\n(GEO Index, RQ Queue, Pub/Sub, Heartbeat)")]
     end
 
-    subgraph Worker["Background Worker Process"]
+    subgraph Worker["Background Worker Process (Vercel Daemon - sin1, Public Beta)"]
         OR["Outbox Relay Thread"]
         EXP["Offer Expiration Reaper (30s TTL)"]
         RQW["RQ Dispatch Worker"]
@@ -232,8 +232,12 @@ sequenceDiagram
   - After pickup: `rider_to_customer_minutes`.
   - Explicitly labeled as `haversine_x1.25_urban_speed_fallback` (not live traffic).
 
-## 9. Failure Handling
+## 9. Vercel Hosting Constraints & Failure Handling
 
+- **SSE duration & reconnect:** Vercel Hobby Python Fluid Compute caps function duration at **300s**. `track_order_sse` sets `sse_max_duration_seconds=240`, emits `retry: 3000`, attaches incrementing `id:` fields, honors `Last-Event-ID` with a fresh authoritative DB snapshot on reconnect, sends 15s keep-alive heartbeats, and closes cleanly on terminal `DELIVERED`/`CANCELLED` events or `event: timeout`.
+- **Daemon lifecycle:** `vercel.json` runs `app.workers.run_worker` via **Vercel Daemons (Public Beta)** (`sin1`, `1Gi` memory, `30s` `SIGTERM` grace period). Daemons run on **production deployments only** during the beta.
+- **Distributed rate limiting:** Requests use a Redis ZSET sliding window across Fluid Compute instances, gracefully falling back to per-instance in-memory limiting if Redis is unreachable.
+- **Connection pooling:** On Vercel (`VERCEL=1`), SQLAlchemy caps per-instance pool size to `pool_size=3, max_overflow=5, pool_recycle=300` so concurrent instances do not exhaust Neon Postgres connection limits.
 - **DB commit succeeds, Redis temporarily down:** The `DISPATCH_ORDER` row is safely committed in `outbox_events`. When Redis recovers, the relay thread publishes it automatically with exponential backoff (up to 60s cap, max 10 attempts).
 - **Redis restarts (cold GEO cache):** `_get_candidate_riders()` seamlessly falls back to a filtered SQL Haversine query across `riders` indexed on `(is_available, last_seen_at)`.
 - **SSE Pub/Sub drop:** `track_order_sse` falls back to lightweight DB state comparison polling so connected clients never miss terminal transitions (`DELIVERED` / `CANCELLED`).

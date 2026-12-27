@@ -23,6 +23,7 @@ from app.core.config import get_settings
 from app.core.database import Base, get_engine
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging, get_logger
+from app.core.redis_client import redis_manager
 import app.models  # noqa: F401
 
 logger = get_logger(__name__)
@@ -56,7 +57,7 @@ async def lifespan(_app: FastAPI):
     settings = get_settings()
     configure_logging(settings.log_level)
     if settings.environment == "production" and settings.jwt_secret.startswith("dev-only-"):
-        logger.warning("SECURITY WARNING: Default development JWT_SECRET is active in production!")
+        logger.critical("SECURITY WARNING: Default development JWT_SECRET is active in production!")
     if settings.auto_create_tables:
         Base.metadata.create_all(bind=get_engine())
     logger.info("Tomato Live API started", extra={"environment": settings.environment})
@@ -95,11 +96,16 @@ def create_app() -> FastAPI:
         start = time.perf_counter()
 
         if settings.rate_limit_enabled and request.url.path not in ("/health", "/docs", "/openapi.json", "/redoc"):
-            client_ip = request.client.host if request.client else "unknown"
+            forwarded_for = request.headers.get("X-Forwarded-For", "")
+            client_ip = forwarded_for.split(",")[0].strip() if forwarded_for else (request.client.host if request.client else "unknown")
             if "/location" in request.url.path:
-                allowed = rate_limiter.allow(f"loc:{client_ip}", settings.rate_limit_location_per_minute)
+                rl_key, rl_limit = f"loc:{client_ip}", settings.rate_limit_location_per_minute
             else:
-                allowed = rate_limiter.allow(f"api:{client_ip}", settings.rate_limit_default_per_minute)
+                rl_key, rl_limit = f"api:{client_ip}", settings.rate_limit_default_per_minute
+            # Prefer Redis distributed rate limiting; fall back to local sliding window if Redis is unavailable
+            allowed = redis_manager.check_rate_limit(rl_key, rl_limit, 60)
+            if allowed is None:
+                allowed = rate_limiter.allow(rl_key, rl_limit)
             if not allowed:
                 return JSONResponse(
                     status_code=429,

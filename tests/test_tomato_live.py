@@ -541,3 +541,55 @@ def test_eval_endpoint_respects_flag(client, monkeypatch):
         monkeypatch.setenv("EVAL_ENABLED", "true")
         get_settings.cache_clear()
 
+
+# 23. Distributed Redis-backed rate limiter
+def test_distributed_redis_rate_limiter(test_env):
+    from app.core.redis_client import redis_manager
+
+    assert redis_manager.check_rate_limit("test-ip-1", limit=2, window_seconds=60) is True
+    assert redis_manager.check_rate_limit("test-ip-1", limit=2, window_seconds=60) is True
+    assert redis_manager.check_rate_limit("test-ip-1", limit=2, window_seconds=60) is False
+    # Separate IP key has independent quota
+    assert redis_manager.check_rate_limit("test-ip-2", limit=2, window_seconds=60) is True
+
+
+# 24. SSE reconnect headers (retry, event ID, Last-Event-ID)
+def test_sse_reconnect_retry_and_event_id(client, session_factory):
+    actors = _bootstrap_eval(client, riders=1, restaurants=1, customers=1)
+    cust = actors["customers"][0]
+    order = _create_ready_order(client, actors, event_id="evt_sse_rec_1")
+    relay_outbox_events(use_rq=False)
+
+    resp = client.get(
+        f"/api/orders/{order['id']}/track?once=true",
+        headers={**_auth(cust["token"]), "Last-Event-ID": "41"},
+    )
+    assert resp.status_code == 200
+    assert "retry: 3000" in resp.text
+    assert "id: 42" in resp.text
+    assert "event: snapshot" in resp.text
+    assert "no-transform" in resp.headers.get("cache-control", "")
+
+
+# 25. Vercel configuration & cloud URL normalization
+def test_vercel_config_and_url_normalization(monkeypatch):
+    from pathlib import Path
+    from app.core.config import Settings
+
+    cfg_path = Path(__file__).resolve().parent.parent / "vercel.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert cfg["fluid"] is True
+    assert cfg["regions"] == ["sin1"]
+    assert "app/main.py" in cfg["functions"]
+    assert "memory" not in cfg["functions"]["app/main.py"]  # Forbidden with Fluid Compute
+    assert cfg["daemons"]["worker"]["instances"] == {"sin1": 1}
+    assert cfg["daemons"]["worker"]["entrypoint"] == "Dockerfile.worker"
+    assert cfg["daemons"]["worker"]["resources"]["requests"]["memory"] == "1Gi"
+
+    s = Settings(database_url="postgres://u:p@ep-cool.ap-southeast-1.aws.neon.tech/neondb?sslmode=require")
+    assert s.normalized_database_url == "postgresql+psycopg://u:p@ep-cool.ap-southeast-1.aws.neon.tech/neondb?sslmode=require"
+
+    s_up = Settings(upstash_redis_url="rediss://default:tok@sg.upstash.io:6379")
+    assert s_up.effective_redis_url == "rediss://default:tok@sg.upstash.io:6379"
+
+

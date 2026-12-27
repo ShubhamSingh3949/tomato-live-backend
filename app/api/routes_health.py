@@ -1,3 +1,5 @@
+import os
+
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select, text
@@ -41,6 +43,8 @@ def health_check(db: Session = Depends(get_db)):
         "service": settings.app_name,
         "version": settings.app_version,
         "environment": settings.environment,
+        "runtime": "vercel" if settings.is_vercel else "standard",
+        "region": os.getenv("VERCEL_REGION") or None,
         "eval_enabled": settings.eval_enabled,
         "checks": {
             "database": {"ok": db_ok, "error": db_error},

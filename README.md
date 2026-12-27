@@ -8,12 +8,12 @@ Designed for **50,000 orders/day** (~0.58 orders/sec average, ~4–6 orders/sec 
 
 - **GitHub Repository:** `https://github.com/ShubhamSingh3949/tomato-live-backend`
 - **Architecture Documentation:** [ARCHITECTURE.md](./ARCHITECTURE.md)
-- **Render Blueprint:** [render.yaml](./render.yaml) *(region: Singapore — Web Service, Background Worker, PostgreSQL, Redis/Key Value)*
-- **Live API URL:** Deploy via `render.yaml` Blueprint (updated post-deployment)
-- **Swagger Docs:** `<LIVE_API_URL>/docs`
-- **Health Check:** `<LIVE_API_URL>/health`
+- **Vercel Configuration:** [vercel.json](./vercel.json) *(region: `sin1` Singapore — Python Fluid Compute API + Vercel Daemon worker)*
+- **Live Vercel API URL:** Pending Vercel account sign-in & Marketplace provisioning
+- **Swagger Docs:** `<VERCEL_API_URL>/docs`
+- **Health Check:** `<VERCEL_API_URL>/health`
 
-> Note: Production Render deployment requires account-owner login/authorization on Render. All code, Dockerfiles, migrations, and `render.yaml` are pre-configured for one-click Singapore-region Blueprint deployment.
+> Deployment target migrated from Render to **Vercel**. `render.yaml` is retained temporarily as legacy reference until live Vercel verification completes. Do not use Render for this deployment.
 
 ## Features
 
@@ -33,7 +33,7 @@ Designed for **50,000 orders/day** (~0.58 orders/sec average, ~4–6 orders/sec 
 7. **Live Location Tracking & Fallback ETA:** Riders send pings to `POST /api/riders/{id}/location`, updating PostgreSQL, Redis GEO (`riders:geo`), and Redis Pub/Sub (`order:{id}:events`). `GET /api/orders/{id}/track` streams Server-Sent Events (SSE) with a documented Haversine fallback ETA model (`distance_km * 1.25 road factor / 25 km/h` — never fabricated traffic data).
 8. **Evidence-Grounded AI Support:** `POST /api/support/ask` queries live DB orders, offers, timestamps, and rider coordinates, classifies delays deterministically (`PAYMENT_PENDING`, `RESTAURANT_PREP_DELAY`, `RIDER_ASSIGNMENT_DELAY`, `DELIVERY_DELAY`, `ON_TRACK`, `UNAVAILABLE`, etc.), and never hallucinates missing data.
 9. **Evaluator Compatibility:** `POST /api/eval/actors` (gated behind `EVAL_ENABLED`) provisions riders, restaurants, customers, and JWT tokens near any coordinate.
-10. **Observability & Safety:** Structured JSON logging, `X-Request-ID` tracing, sliding-window rate limiting, graceful worker shutdown (`SIGINT`/`SIGTERM`), and comprehensive `/health` checks (DB, Redis, queue depth, worker heartbeat, pending outbox count).
+10. **Observability & Safety:** Structured JSON logging, `X-Request-ID` tracing, **Redis-backed distributed sliding-window rate limiting** (with automatic local fallback), graceful worker shutdown (`SIGINT`/`SIGTERM`), and comprehensive `/health` checks (DB, Redis, queue depth, worker heartbeat, pending outbox count, runtime/region).
 
 ## Technology Stack
 
@@ -43,7 +43,8 @@ Designed for **50,000 orders/day** (~0.58 orders/sec average, ~4–6 orders/sec 
 - **Cache / Queue / GEO / PubSub:** Redis 7, RQ
 - **Auth & Crypto:** PyJWT (HS256), bcrypt, HMAC-SHA256 (`hmac.compare_digest`)
 - **Testing:** Pytest, HTTPX, FakeRedis
-- **Containers & PaaS:** Docker, Docker Compose, Render Blueprint (`render.yaml`)
+- **Platform:** Vercel Python Fluid Compute (`sin1`) + Vercel Daemons Public Beta (`Dockerfile.worker`) + Marketplace Neon Postgres & Upstash Redis
+- **Containers & Local Dev:** Docker, Docker Compose
 
 ## Project Structure
 
@@ -163,8 +164,8 @@ python -m app.workers.run_worker
 
 | Variable | Default | Description |
 |---|---|---|
-| `DATABASE_URL` | `postgresql+psycopg://...` | PostgreSQL connection URL (`postgres://` auto-normalized) |
-| `REDIS_URL` | `redis://localhost:6379/0` | Redis URL for GEO index, RQ queue, Pub/Sub, heartbeat |
+| `DATABASE_URL` | `postgresql+psycopg://...` | PostgreSQL connection URL (`postgres://` auto-normalized; also supports `DATABASE_URL_POOLED` / `POSTGRES_URL`) |
+| `REDIS_URL` | `redis://localhost:6379/0` | Redis URL for GEO, RQ queue, Pub/Sub, rate limit, heartbeat (supports TLS `rediss://` & `UPSTASH_REDIS_URL` fallback) |
 | `JWT_SECRET` | *(required in prod)* | HS256 signing secret (use >= 32 bytes) |
 | `WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | Payment webhook HMAC-SHA256 shared secret |
 | `WEBHOOK_TOLERANCE_SECONDS` | `300` | Allowed clock skew / replay window in seconds |
@@ -219,7 +220,7 @@ pytest -v
 ```
 
 Measured test result (`Python 3.14.7`, SQLite WAL + FakeRedis):
-- **16 / 16 passed** in **9.53s** covering:
+- **19 / 19 passed** in **10.71s** covering:
   - Health check & OpenAPI docs
   - Customer registration/login & `/me`
   - Role-based authorization across customer/restaurant/rider/admin
@@ -231,11 +232,13 @@ Measured test result (`Python 3.14.7`, SQLite WAL + FakeRedis):
   - 5 simultaneous offer acceptances (strictly 1 succeeds, 4 receive `409`)
   - Offer expiration, late acceptance rejection (`409 OFFER_EXPIRED`) & automatic reassignment
   - 6 concurrent dispatch workers on the same order (strictly 1 pending offer created)
-  - SSE live tracking stream (`text/event-stream`, `event: snapshot`)
+  - SSE live tracking stream (`text/event-stream`, `event: snapshot`, `retry: 3000`, `id:`, `Last-Event-ID`)
   - Evidence-grounded AI support answers (including missing orders & delay classification)
   - Full lifecycle (`reject -> reassign -> accept -> PICKED_UP -> DELIVERED`) & active capacity release
   - PostgreSQL dialect SQL compilation (`FOR UPDATE SKIP LOCKED`, CHECK constraints, partial unique index)
   - Evaluator endpoint flag enforcement (`EVAL_ENABLED=false` returns `403`)
+  - Distributed Redis sliding-window rate limiter
+  - `vercel.json` configuration schema & Neon/Upstash URL normalization
 
 Run the load simulation (200 orders, 100 moving riders, 8 concurrent workers):
 
@@ -245,30 +248,30 @@ python scripts/load_simulation.py
 
 Measured simulation output (`sqlite-wal+fakeredis`, 8 threads):
 - **Orders dispatched:** `200 / 200` (0 failures)
-- **Location updates:** `100` riders in `733.03 ms`
-- **Dispatch throughput:** `58.7 orders/sec` (`3.409 s` total for 200 orders)
-- **Dispatch latency:** p50 = `33.73 ms`, p95 = `469.06 ms`, p99 = `2068.41 ms`
-- **Offers accepted:** `200 / 200` (0 conflicts, `2.014 s`)
+- **Location updates:** `100` riders in `595.76 ms`
+- **Dispatch throughput:** `54.6 orders/sec` (`3.663 s` total for 200 orders)
+- **Dispatch latency:** p50 = `61.2 ms`, p95 = `485.15 ms`, p99 = `1993.93 ms`
+- **Offers accepted:** `200 / 200` (0 conflicts, `1.763 s`)
 - **Invariants verified:**
   - `duplicate_assignments`: **0** (`200` total, `200` distinct orders)
   - `duplicate_pending_offers`: **0**
   - `riders_over_capacity`: **0** (`max_rider_load: 3`, capacity: `3`)
 
-Live production verification script (run immediately after Render deployment):
+Live production verification script (run immediately after Vercel deployment):
 
 ```bash
-python scripts/verify_live.py https://<YOUR-SERVICE>.onrender.com
+python scripts/verify_live.py https://<YOUR-VERCEL-PROJECT>.vercel.app
 ```
 
 *(Note: SQLite serializes writes across threads on one file lock, explaining the p99 tail; PostgreSQL row-level locking removes this global write bottleneck in production.)*
 
-## Deploying on Render (Singapore Region)
+## Deploying on Vercel (`sin1` Singapore)
 
-1. Push this repository to GitHub.
-2. In Render Dashboard: **New -> Blueprint** -> select `tomato-live-backend`.
-3. Render reads [render.yaml](./render.yaml) and provisions all 4 Singapore-region resources:
-   - `tomato-live-api` (Docker web service, runs `alembic upgrade head && uvicorn ...`)
-   - `tomato-live-worker` (Docker background worker, runs `python -m app.workers.run_worker`)
-   - `tomato-live-db` (PostgreSQL)
-   - `tomato-live-redis` (Redis-compatible Key Value store, `maxmemoryPolicy: noeviction`)
-4. Verify `/health` shows `"database": {"ok": true}`, `"redis": {"ok": true}`, and `"worker": {"ok": true}`.
+1. Link the repository in Vercel Dashboard (**Add New Project -> Import `ShubhamSingh3949/tomato-live-backend`**) or via CLI: `vercel link`.
+2. Provision **Neon Postgres** and **Upstash Redis** via Vercel Marketplace (`vercel install neon`, `vercel install upstash`) in Singapore, ensuring `DATABASE_URL` and `REDIS_URL` (TLS `rediss://`) are configured.
+3. Set production environment variables: `ENVIRONMENT=production`, `JWT_SECRET` (strong random >= 32 bytes), `WEBHOOK_SECRET=whsec_aiopen_r2_test`, `EVAL_ENABLED=true`, `CORS_ORIGINS=*`.
+4. Run Alembic migrations against the real PostgreSQL database: `alembic upgrade head`.
+5. Deploy to production (`vercel --prod` or push to `main`). [vercel.json](./vercel.json) configures:
+   - **API:** FastAPI on Python Fluid Compute (`app/main.py`, region `sin1`, `maxDuration: 300`, SSE safely capped at `240s` with `retry: 3000` + `Last-Event-ID`).
+   - **Background Worker:** **Vercel Daemon (Public Beta)** running `python -m app.workers.run_worker` from [Dockerfile.worker](./Dockerfile.worker) (`instances: { sin1: 1 }`, `memory: 1Gi`, `terminationGracePeriodSeconds: 30`). Note: Daemons run on **production deployments only** during the beta.
+6. Verify live health & full flow with `python scripts/verify_live.py https://<YOUR-VERCEL-PROJECT>.vercel.app`.

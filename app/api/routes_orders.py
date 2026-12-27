@@ -167,12 +167,15 @@ async def track_order_sse(
     order_id: str,
     request: Request,
     once: bool = False,
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
     ctx: AuthContext = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Server-Sent Events (SSE) stream for real-time order status, rider location, and ETA updates.
 
-    Pass `?once=true` to receive the initial snapshot event and close immediately (useful for health checks/tests).
+    Includes `retry: 3000`, incrementing event IDs, `Last-Event-ID` reconnect support, heartbeat keep-alives,
+    and graceful `event: timeout` closing before serverless function duration limits.
+    Pass `?once=true` to receive the initial snapshot event and close immediately.
     """
     order = db.get(Order, order_id)
     if order is None:
@@ -182,9 +185,16 @@ async def track_order_sse(
 
     initial_snapshot = serialize_order(db, order, include_events=True).model_dump(mode="json")
     settings = get_settings()
+    try:
+        start_seq = int(last_event_id) + 1 if last_event_id and last_event_id.isdigit() else 1
+    except Exception:
+        start_seq = 1
 
     async def event_generator():
-        yield f"event: snapshot\ndata: {json.dumps(initial_snapshot)}\n\n"
+        seq = start_seq
+        yield "retry: 3000\n\n"
+        yield f"id: {seq}\nevent: snapshot\ndata: {json.dumps(initial_snapshot)}\n\n"
+        seq += 1
         if once:
             return
 
@@ -213,7 +223,7 @@ async def track_order_sse(
                     break
                 now_mono = time.monotonic()
                 if (now_mono - start_time) >= settings.sse_max_duration_seconds:
-                    yield "event: timeout\ndata: {\"message\": \"reconnect\"}\n\n"
+                    yield f"id: {seq}\nevent: timeout\ndata: {json.dumps({'message': 'reconnect', 'retry_ms': 3000})}\n\n"
                     break
 
                 emitted = False
@@ -226,7 +236,8 @@ async def track_order_sse(
                                 raw_data = raw_data.decode("utf-8")
                             parsed = json.loads(raw_data) if isinstance(raw_data, str) else raw_data
                             ev_name = parsed.get("event", "update")
-                            yield f"event: {ev_name}\ndata: {json.dumps(parsed)}\n\n"
+                            yield f"id: {seq}\nevent: {ev_name}\ndata: {json.dumps(parsed)}\n\n"
+                            seq += 1
                             emitted = True
                             ev_status = (parsed.get("data") or {}).get("status")
                             if ev_status in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value):
@@ -250,10 +261,12 @@ async def track_order_sse(
                             )
                             if sig != last_state_sig:
                                 last_state_sig = sig
-                                yield f"event: update\ndata: {json.dumps(snap)}\n\n"
+                                yield f"id: {seq}\nevent: update\ndata: {json.dumps(snap)}\n\n"
+                                seq += 1
                                 emitted = True
                             if fresh.status in (OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value):
-                                yield f"event: complete\ndata: {json.dumps(snap)}\n\n"
+                                yield f"id: {seq}\nevent: complete\ndata: {json.dumps(snap)}\n\n"
+                                seq += 1
                                 break
                     finally:
                         sess.close()
@@ -275,7 +288,7 @@ async def track_order_sse(
         event_generator(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },

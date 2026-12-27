@@ -120,10 +120,18 @@ def verify(base_url: str) -> dict:
             assert loc.status_code == 200
             results["offer_accept_and_location"] = {"status": "ok", "order_status": ac.json()["order_status"]}
 
-        # 11. SSE live tracking snapshot
-        sse = client.get(f"{base}/api/orders/{order_id}/track?once=true", headers={"Authorization": f"Bearer {cust['token']}"})
+        # 11. SSE live tracking snapshot + reconnect metadata
+        sse = client.get(
+            f"{base}/api/orders/{order_id}/track?once=true",
+            headers={"Authorization": f"Bearer {cust['token']}", "Last-Event-ID": "10"},
+        )
         assert sse.status_code == 200 and "event: snapshot" in sse.text
-        results["sse_track"] = {"status": sse.status_code, "content_type": sse.headers.get("content-type")}
+        assert "retry: 3000" in sse.text and "id: 11" in sse.text
+        results["sse_track"] = {
+            "status": sse.status_code,
+            "content_type": sse.headers.get("content-type"),
+            "reconnect_headers": "verified",
+        }
 
         # 12. Grounded AI support
         sup = client.post(f"{base}/api/support/ask", json={"order_id": order_id, "question": "Where is my order?"}, headers={"Authorization": f"Bearer {cust['token']}"})
