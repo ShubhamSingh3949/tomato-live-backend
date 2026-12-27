@@ -1,7 +1,7 @@
 """Live production verification script for Tomato Live.
 
 Usage:
-    python scripts/verify_live.py https://tomato-live-api.onrender.com
+    python scripts/verify_live.py https://tomato-live-backend-bay.vercel.app
 
 Executes safe end-to-end HTTP checks against a deployed instance using clearly labeled eval actors.
 """
@@ -143,7 +143,7 @@ def verify(base_url: str) -> dict:
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("Usage: python scripts/verify_live.py https://<service>.onrender.com")
+        print("Usage: python scripts/verify_live.py https://tomato-live-backend-bay.vercel.app")
         sys.exit(2)
     out = verify(sys.argv[1])
     print(json.dumps(out, indent=2))

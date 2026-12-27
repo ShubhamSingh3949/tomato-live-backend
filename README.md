@@ -6,14 +6,14 @@ Designed for **50,000 orders/day** (~0.58 orders/sec average, ~4–6 orders/sec 
 
 ## Key Links
 
-- **GitHub Repository:** `https://github.com/ShubhamSingh3949/tomato-live-backend`
+- **GitHub Repository:** https://github.com/ShubhamSingh3949/tomato-live-backend
+- **Production Vercel API URL:** https://tomato-live-backend-bay.vercel.app *(region: `sin1` Singapore — Python Fluid Compute)*
+- **Swagger / OpenAPI Docs:** https://tomato-live-backend-bay.vercel.app/docs
+- **Health Check:** https://tomato-live-backend-bay.vercel.app/health
 - **Architecture Documentation:** [ARCHITECTURE.md](./ARCHITECTURE.md)
-- **Vercel Configuration:** [vercel.json](./vercel.json) *(region: `sin1` Singapore — Python Fluid Compute API + Vercel Daemon worker)*
-- **Live Vercel API URL:** Pending Vercel account sign-in & Marketplace provisioning
-- **Swagger Docs:** `<VERCEL_API_URL>/docs`
-- **Health Check:** `<VERCEL_API_URL>/health`
-
-> Deployment target migrated from Render to **Vercel**. `render.yaml` is retained temporarily as legacy reference until live Vercel verification completes. Do not use Render for this deployment.
+- **Vercel Configuration:** [vercel.json](./vercel.json) *(API + Vercel Daemon worker `sin1`)*
+- **Database:** Neon PostgreSQL 18.7 (`tomato-live-db`, free `free_v3`, region `sin1`, Alembic `0001_initial`) — **LIVE & VERIFIED**
+- **Redis:** Upstash Redis (`tomato-live-redis`, free `free`, region `sin1`, `eviction=false`) — **pending browser terms acceptance**
 
 ## Features
 
@@ -95,8 +95,8 @@ tomato-live-backend/
 ├── docker-compose.yml
 ├── Dockerfile
 ├── pytest.ini
-├── render.yaml
 ├── requirements.txt
+├── vercel.json
 ├── ARCHITECTURE.md
 └── README.md
 ```
@@ -257,10 +257,10 @@ Measured simulation output (`sqlite-wal+fakeredis`, 8 threads):
   - `duplicate_pending_offers`: **0**
   - `riders_over_capacity`: **0** (`max_rider_load: 3`, capacity: `3`)
 
-Live production verification script (run immediately after Vercel deployment):
+Live production verification script:
 
 ```bash
-python scripts/verify_live.py https://<YOUR-VERCEL-PROJECT>.vercel.app
+python scripts/verify_live.py https://tomato-live-backend-bay.vercel.app
 ```
 
 *(Note: SQLite serializes writes across threads on one file lock, explaining the p99 tail; PostgreSQL row-level locking removes this global write bottleneck in production.)*
@@ -274,4 +274,4 @@ python scripts/verify_live.py https://<YOUR-VERCEL-PROJECT>.vercel.app
 5. Deploy to production (`vercel --prod` or push to `main`). [vercel.json](./vercel.json) configures:
    - **API:** FastAPI on Python Fluid Compute (`app/main.py`, region `sin1`, `maxDuration: 300`, SSE safely capped at `240s` with `retry: 3000` + `Last-Event-ID`).
    - **Background Worker:** **Vercel Daemon (Public Beta)** running `python -m app.workers.run_worker` from [Dockerfile.worker](./Dockerfile.worker) (`instances: { sin1: 1 }`, `memory: 1Gi`, `terminationGracePeriodSeconds: 30`). Note: Daemons run on **production deployments only** during the beta.
-6. Verify live health & full flow with `python scripts/verify_live.py https://<YOUR-VERCEL-PROJECT>.vercel.app`.
+6. Verify live health & full flow with `python scripts/verify_live.py https://tomato-live-backend-bay.vercel.app`.
